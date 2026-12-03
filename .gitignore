@@ -1,0 +1,5 @@
+sourcemap.json
+*.rbxm
+*.rbxmx
+tests/build
+Packages
