@@ -1,6 +1,7 @@
 --!native
 local Players = game:GetService("Players")
 local CollectionService = game:GetService("CollectionService")
+local HttpService = game:GetService("HttpService")
 
 local Root = script.Parent
 local Config = require(Root.Config)
@@ -8,6 +9,8 @@ local Protocol = require(Root.Protocol)
 local Pool = require(Root.Pool)
 local Clock = require(Root.Clock)
 local Lock = require(Root.Lock)
+local Features = require(Root.Features)
+local Stats = require(Root.Stats)
 local Types = require(Root.Types)
 
 local Topics = Protocol.Topics
@@ -18,6 +21,9 @@ local Client = {}
 local Settings: Types.Config
 local Workers: Pool.Pool
 local Delays: any
+local StatsTable: any
+local Remotes: Folder
+local Detach: { [BasePart]: () -> () } = {}
 local Started = false
 local Bound: { [BasePart]: number } = {}
 local Connections: { [BasePart]: RBXScriptConnection } = {}
@@ -81,6 +87,9 @@ local function Bind(Part: BasePart)
 	if not Owned then
 		QueueResync(Id)
 	end
+	Detach[Part] = Features.Attach(Part, Id, Owned, function(ChildId: number, ParentId: number, Offset: CFrame?)
+		Workers:Send(ShardOf(ChildId), Topics.Mount, ChildId, ParentId, Offset)
+	end)
 	Connections[Part] = Part:GetAttributeChangedSignal(Attributes.Owner):Connect(function()
 		local Current = Bound[Part]
 		if Current then
@@ -98,6 +107,11 @@ local function Unbind(Part: BasePart)
 		return
 	end
 	Bound[Part] = nil
+	local Cleanup = Detach[Part]
+	if Cleanup then
+		Detach[Part] = nil
+		Cleanup()
+	end
 	local Connection = Connections[Part]
 	if Connection then
 		Connection:Disconnect()
@@ -125,10 +139,32 @@ function Client.GetRenderTime(Target: Types.Target): number?
 	return Clock.Now() - Delay
 end
 
+function Client.GetStats(): { [string]: number }
+	return Stats.Aggregate(StatsTable, Settings.WorkerCount)
+end
+
+function Client.GetServerStats(): { [string]: number }?
+	local Text = Remotes:GetAttribute("TempoStats")
+	if type(Text) ~= "string" then
+		return nil
+	end
+	local Success, Decoded = pcall(HttpService.JSONDecode, HttpService, Text)
+	if Success and type(Decoded) == "table" then
+		return Decoded
+	end
+	return nil
+end
+
+function Client.SetDebug(Enabled: boolean)
+	assert(Started, "Tempo.Start must be called before the debugger is used")
+	Settings.Debug = Enabled
+	Workers:Broadcast(Topics.Debug, Enabled)
+end
+
 function Client.Start(Overrides: { [string]: any }?)
 	assert(not Started, "Tempo: already started")
 	Started = true
-	local Remotes = Root:WaitForChild(Protocol.RemotesName) :: Folder
+	Remotes = Root:WaitForChild(Protocol.RemotesName) :: Folder
 	Settings = Config.Merge(Overrides)
 	Settings.WorkerCount = Remotes:GetAttribute("Shards") :: number
 	Settings.TickRate = Remotes:GetAttribute("TickRate") :: number
@@ -139,6 +175,7 @@ function Client.Start(Overrides: { [string]: any }?)
 	ResyncRemote = Remotes:WaitForChild("Resync") :: RemoteEvent
 	Clock.Init()
 	Delays = SharedTable.new()
+	StatsTable = SharedTable.new()
 	Workers = Pool.new(Root.Workers.ClientWorker :: Actor, Settings.WorkerCount)
 	for Shard = 1, Settings.WorkerCount do
 		Workers:Send(
@@ -148,7 +185,8 @@ function Client.Start(Overrides: { [string]: any }?)
 			Remotes:WaitForChild(`State{Shard}`),
 			Remotes:WaitForChild(`Report{Shard}`),
 			Delays,
-			Clock.Offset
+			Clock.Offset,
+			StatsTable
 		)
 	end
 
@@ -174,6 +212,10 @@ function Client.Start(Overrides: { [string]: any }?)
 			Workers:Broadcast(Topics.Offset, Clock.Update())
 		end
 	end)
+
+	if Settings.Debug then
+		Workers:Broadcast(Topics.Debug, true)
+	end
 end
 
 return Client

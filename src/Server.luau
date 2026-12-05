@@ -2,6 +2,7 @@
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local CollectionService = game:GetService("CollectionService")
+local HttpService = game:GetService("HttpService")
 
 local Root = script.Parent
 local Config = require(Root.Config)
@@ -10,6 +11,10 @@ local Pool = require(Root.Pool)
 local Clock = require(Root.Clock)
 local Lock = require(Root.Lock)
 local Interpolation = require(Root.Interpolation)
+local Mounts = require(Root.Mounts)
+local AnimationState = require(Root.AnimationState)
+local HumanoidState = require(Root.HumanoidState)
+local Stats = require(Root.Stats)
 local Types = require(Root.Types)
 
 local Topics = Protocol.Topics
@@ -29,6 +34,7 @@ local Released: { { Id: number, At: number } } = {}
 local ReleasedHead = 1
 local ReleasedTail = 0
 local ResyncStamps: { [Player]: number } = {}
+local StatsTable: any
 
 local MaxId = 65535
 local IdCooldown = 5
@@ -36,7 +42,19 @@ local IdCooldown = 5
 local HandleClass = {}
 HandleClass.__index = HandleClass
 
-local function AllocateId(): number
+local function AllocateId(Shard: number?): number
+	if Shard then
+		local Count = Settings.WorkerCount
+		while NextId < MaxId do
+			NextId += 1
+			if NextId % Count + 1 == Shard then
+				return NextId
+			end
+			ReleasedTail += 1
+			Released[ReleasedTail] = { Id = NextId, At = -math.huge }
+		end
+		error("Tempo: entity id space exhausted")
+	end
 	if ReleasedHead <= ReleasedTail then
 		local Entry = Released[ReleasedHead]
 		if os.clock() - Entry.At >= IdCooldown then
@@ -100,11 +118,20 @@ function HandleClass.Destroy(Self: Types.Handle)
 	Handles[Self.Id] = nil
 	ByInstance[Self.Instance] = nil
 	Histories[Self.Id] = nil
+	for _, Child in Handles do
+		if Child.MountParent == Self then
+			Child:ClearMount()
+		end
+	end
 	Workers:Send(Self.Shard, Topics.Remove, Self.Id)
 	if Self.Connection then
 		Self.Connection:Disconnect()
 		Self.Connection = nil
 	end
+	for _, Cleanup in Self.Cleanup do
+		Cleanup()
+	end
+	table.clear(Self.Cleanup)
 	local Part = Self.Instance
 	CollectionService:RemoveTag(Part, Protocol.Tag)
 	Part:SetAttribute(Attributes.Id, nil)
@@ -112,6 +139,11 @@ function HandleClass.Destroy(Self: Types.Handle)
 	Part:SetAttribute(Attributes.Full, nil)
 	Part:SetAttribute(Attributes.Direct, nil)
 	Part:SetAttribute(Attributes.Locked, nil)
+	Part:SetAttribute(Attributes.MountParent, nil)
+	Part:SetAttribute(Attributes.MountOffset, nil)
+	Part:SetAttribute(Attributes.State, nil)
+	Part:SetAttribute(Attributes.Disabled, nil)
+	Part:SetAttribute(Attributes.Animations, nil)
 	if Self.Locked and Part.Parent then
 		Lock.Remove(Part)
 	end
@@ -153,10 +185,136 @@ function HandleClass.GetCFrame(Self: Types.Handle): CFrame
 end
 
 function HandleClass.GetCFrameAt(Self: Types.Handle, Time: number): CFrame?
+	local Parent = Self.MountParent
+	if Parent and Self.MountOffset then
+		local ParentFrame = HandleClass.GetCFrameAt(Parent, Time)
+		if ParentFrame then
+			return ParentFrame * Self.MountOffset
+		end
+		return nil
+	end
 	return Server.QueryHistory(Self.Id, Time)
 end
 
-function Server.QueryHistory(Id: number, Time: number): CFrame?
+function HandleClass.SetMount(Self: Types.Handle, Parent: Types.Handle, Offset: CFrame?)
+	assert(not Self.Destroyed and not Parent.Destroyed, "Tempo: cannot mount a destroyed entity")
+	assert(Parent ~= Self, "Tempo: an entity cannot be mounted to itself")
+	if Parent.Shard ~= Self.Shard then
+		error("Tempo: a mounted entity must share a worker shard with its parent, register it with ShardWith = parent", 2)
+	end
+	if
+		Mounts.CreatesCycle(Self, Parent, function(Node: any)
+			return Node.MountParent
+		end)
+	then
+		error("Tempo: this mount would create a cycle", 2)
+	end
+	local Relative = Offset or Parent.Instance.CFrame:ToObjectSpace(Self.Instance.CFrame)
+	Self.MountParent = Parent
+	Self.MountOffset = Relative
+	Self.Instance:SetAttribute(Attributes.MountOffset, Relative)
+	Self.Instance:SetAttribute(Attributes.MountParent, Parent.Id)
+	Workers:Send(Self.Shard, Topics.Mount, Self.Id, Parent.Id)
+end
+
+function HandleClass.ClearMount(Self: Types.Handle)
+	if not Self.MountParent then
+		return
+	end
+	Self.MountParent = nil
+	Self.MountOffset = nil
+	if not Self.Destroyed then
+		Self.Instance:SetAttribute(Attributes.MountParent, nil)
+		Self.Instance:SetAttribute(Attributes.MountOffset, nil)
+		Workers:Send(Self.Shard, Topics.Mount, Self.Id, 0)
+	end
+end
+
+local function PublishAnimations(Self: Types.Handle)
+	local Text = AnimationState.Encode(Self.Animations)
+	Self.Instance:SetAttribute(Attributes.Animations, if #Text > 0 then Text else nil)
+end
+
+function HandleClass.PlayAnimation(Self: Types.Handle, Animation: Animation | string, Options: Types.AnimationOptions?): number
+	assert(not Self.Destroyed, "Tempo: entity is destroyed")
+	local Id = if type(Animation) == "string" then Animation else Animation.AnimationId
+	assert(AnimationState.Valid(Id), "Tempo: invalid animation id")
+	assert(#Self.Animations < 16, "Tempo: too many active animations on one entity")
+	Self.NextToken += 1
+	local Token = Self.NextToken
+	table.insert(Self.Animations, {
+		Token = Token,
+		Id = Id,
+		Speed = if Options and Options.Speed then Options.Speed else 1,
+		Weight = if Options and Options.Weight then Options.Weight else 1,
+		Start = Clock.Now(),
+	})
+	PublishAnimations(Self)
+	if Options and Options.Duration then
+		task.delay(Options.Duration, function()
+			Self:StopAnimation(Token)
+		end)
+	end
+	return Token
+end
+
+function HandleClass.StopAnimation(Self: Types.Handle, Token: number)
+	if Self.Destroyed then
+		return
+	end
+	for Index, Entry in Self.Animations do
+		if Entry.Token == Token then
+			table.remove(Self.Animations, Index)
+			PublishAnimations(Self)
+			return
+		end
+	end
+end
+
+function HandleClass.StopAllAnimations(Self: Types.Handle)
+	if Self.Destroyed or #Self.Animations == 0 then
+		return
+	end
+	table.clear(Self.Animations)
+	PublishAnimations(Self)
+end
+
+local function AttachHumanoid(Handle: Types.Handle)
+	local Part = Handle.Instance
+	local Model = Part:FindFirstAncestorOfClass("Model")
+	local Humanoid = if Model then Model:FindFirstChildWhichIsA("Humanoid", true) else nil
+	if not Humanoid then
+		return
+	end
+	local Values: { number } = {}
+	for _, Item in Enum.HumanoidStateType:GetEnumItems() do
+		table.insert(Values, Item.Value)
+	end
+	local function PublishState()
+		Part:SetAttribute(Attributes.State, Humanoid:GetState().Value)
+	end
+	local function PublishMask()
+		Part:SetAttribute(
+			Attributes.Disabled,
+			HumanoidState.MaskFrom(Values, function(Value: number)
+				local Item = Enum.HumanoidStateType:FromValue(Value)
+				return if Item then Humanoid:GetStateEnabled(Item) else true
+			end)
+		)
+	end
+	PublishMask()
+	PublishState()
+	local StateConnection = Humanoid.StateChanged:Connect(PublishState)
+	local MaskConnection = Humanoid.StateEnabledChanged:Connect(PublishMask)
+	table.insert(Handle.Cleanup, function()
+		StateConnection:Disconnect()
+		MaskConnection:Disconnect()
+	end)
+end
+
+function Server.QueryHistory(Id: number, RequestedTime: number): CFrame?
+	local Now = Clock.Now()
+	local Time = math.clamp(RequestedTime, Now - Settings.MaxRewind, Now)
 	local History = Histories[Id]
 	if not History then
 		return nil
@@ -233,7 +391,8 @@ function Server.Register(Target: Instance, Options: Types.Options?): Types.Handl
 	assert(Started, "Tempo.Start must be called before Register")
 	local Part = ResolvePart(Target)
 	assert(not ByInstance[Part], "Tempo: instance is already registered")
-	local Id = AllocateId()
+	local ShardWith = if Options then Options.ShardWith else nil
+	local Id = AllocateId(if ShardWith then ShardWith.Shard else nil)
 	local Shard = Id % Settings.WorkerCount + 1
 	local Owner = if Options then Options.Owner else nil
 	local Full = if Options and Options.Full then true else false
@@ -251,6 +410,11 @@ function Server.Register(Target: Instance, Options: Types.Options?): Types.Handl
 		Locked = Locked,
 		Destroyed = false,
 		Connection = nil,
+		MountParent = nil,
+		MountOffset = nil,
+		Animations = {},
+		NextToken = 0,
+		Cleanup = {},
 	}, HandleClass) :: any
 	Handles[Id] = Handle
 	ByInstance[Part] = Handle
@@ -264,6 +428,9 @@ function Server.Register(Target: Instance, Options: Types.Options?): Types.Handl
 	Part:SetAttribute(Attributes.Direct, Direct)
 	Part:SetAttribute(Attributes.Locked, Locked)
 	Workers:Send(Shard, Topics.Add, Id, Part, Full, OwnerId, History, Paused)
+	if Options and Options.SyncHumanoid then
+		AttachHumanoid(Handle)
+	end
 	CollectionService:AddTag(Part, Protocol.Tag)
 	Handle.Connection = Part.Destroying:Once(function()
 		Handle.Connection = nil
@@ -281,7 +448,20 @@ function Server.GetCFrameAt(Target: Types.Target, Time: number): CFrame?
 	if not Handle then
 		return nil
 	end
-	return Server.QueryHistory(Handle.Id, Time)
+	return Handle:GetCFrameAt(Time)
+end
+
+function Server.GetStats(): { [string]: number }
+	return Stats.Aggregate(StatsTable, Settings.WorkerCount)
+end
+
+function Server.SetDebug(Enabled: boolean)
+	assert(Started, "Tempo.Start must be called before the debugger is used")
+	Settings.Debug = Enabled
+	Workers:Broadcast(Topics.Debug, Enabled)
+	if not Enabled then
+		Remotes:SetAttribute("TempoStats", nil)
+	end
 end
 
 local function SyncViewers()
@@ -367,6 +547,7 @@ function Server.Start(Overrides: { [string]: any }?)
 	Started = true
 	Clock.Init()
 	Remotes = CreateRemotes()
+	StatsTable = SharedTable.new()
 	local Template = Root.Workers.ServerWorker :: Actor
 	Workers = Pool.new(Template, Settings.WorkerCount)
 	for Shard = 1, Settings.WorkerCount do
@@ -376,7 +557,8 @@ function Server.Start(Overrides: { [string]: any }?)
 			Settings,
 			Remotes:FindFirstChild(`State{Shard}`),
 			Remotes:FindFirstChild(`Report{Shard}`),
-			Clock.Offset
+			Clock.Offset,
+			StatsTable
 		)
 	end
 
@@ -423,6 +605,19 @@ function Server.Start(Overrides: { [string]: any }?)
 			Workers:Broadcast(Topics.Offset, Clock.Update())
 		end
 	end)
+
+	task.spawn(function()
+		while true do
+			task.wait(1)
+			if Settings.Debug then
+				Remotes:SetAttribute("TempoStats", HttpService:JSONEncode(Server.GetStats()))
+			end
+		end
+	end)
+
+	if Settings.Debug then
+		Workers:Broadcast(Topics.Debug, true)
+	end
 
 	if Settings.TrackCharacters then
 		Players.PlayerAdded:Connect(TrackCharacter)

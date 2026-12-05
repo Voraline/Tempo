@@ -10,6 +10,11 @@ return {
 		Full = "TempoFull",
 		Direct = "TempoDirect",
 		Locked = "TempoLocked",
+		MountParent = "TempoMountParent",
+		MountOffset = "TempoMountOffset",
+		State = "TempoState",
+		Disabled = "TempoDisabled",
+		Animations = "TempoAnimations",
 	},
 	Topics = {
 		Init = "Init",
@@ -23,5 +28,7 @@ return {
 		Offset = "Offset",
 		Bind = "Bind",
 		Unbind = "Unbind",
+		Mount = "Mount",
+		Debug = "Debug",
 	},
 }
