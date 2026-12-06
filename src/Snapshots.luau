@@ -12,9 +12,6 @@ export type Snapshots = {
 	Last: number,
 	Cursor: number,
 	Version: number,
-	ExtrapolationTime: number,
-	ExtrapolationDistanceSquared: number,
-	ExtrapolationDistance: number,
 	Times: { number },
 	X: { number },
 	Y: { number },
@@ -30,12 +27,10 @@ export type Snapshots = {
 	InverseSpan: { number },
 	ScaleStart: { number },
 	ScaleEnd: { number },
-	Pin: { number },
-	Reach: { number },
 	Arrays: { { number } },
 }
 
-function Snapshots.New(Capacity: number, ExtrapolationTime: number?, ExtrapolationDistance: number?): Snapshots
+function Snapshots.New(Capacity: number): Snapshots
 	local Physical = Capacity * 2
 	local Times = table.create(Physical, 0)
 	local X = table.create(Physical, 0)
@@ -52,9 +47,6 @@ function Snapshots.New(Capacity: number, ExtrapolationTime: number?, Extrapolati
 	local InverseSpan = table.create(Physical, 1)
 	local ScaleStart = table.create(Physical, 1)
 	local ScaleEnd = table.create(Physical, 1)
-	local Pin = table.create(Physical, 0)
-	local Reach = table.create(Physical, 0)
-	local Distance = ExtrapolationDistance or 0
 	return {
 		Capacity = Capacity,
 		Physical = Physical,
@@ -62,9 +54,6 @@ function Snapshots.New(Capacity: number, ExtrapolationTime: number?, Extrapolati
 		Last = 0,
 		Cursor = 1,
 		Version = 0,
-		ExtrapolationTime = ExtrapolationTime or 0,
-		ExtrapolationDistanceSquared = Distance * Distance,
-		ExtrapolationDistance = Distance,
 		Times = Times,
 		X = X,
 		Y = Y,
@@ -80,9 +69,7 @@ function Snapshots.New(Capacity: number, ExtrapolationTime: number?, Extrapolati
 		InverseSpan = InverseSpan,
 		ScaleStart = ScaleStart,
 		ScaleEnd = ScaleEnd,
-		Pin = Pin,
-		Reach = Reach,
-		Arrays = { Times, X, Y, Z, VX, VY, VZ, A, B, C, D, Span, InverseSpan, ScaleStart, ScaleEnd, Pin, Reach },
+		Arrays = { Times, X, Y, Z, VX, VY, VZ, A, B, C, D, Span, InverseSpan, ScaleStart, ScaleEnd },
 	}
 end
 
@@ -124,8 +111,7 @@ local function Write(
 	A: number,
 	B: number,
 	C: number,
-	D: number,
-	Pin: number
+	D: number
 )
 	Self.Times[Index] = Time
 	Self.X[Index] = X
@@ -138,16 +124,6 @@ local function Write(
 	Self.B[Index] = B
 	Self.C[Index] = C
 	Self.D[Index] = D
-	Self.Pin[Index] = Pin
-	local Reach = 0
-	local Speed = VX * VX + VY * VY + VZ * VZ
-	if Self.ExtrapolationTime > 0 and Speed > 1e-8 then
-		Reach = Self.ExtrapolationTime
-		if Speed * Reach * Reach > Self.ExtrapolationDistanceSquared then
-			Reach = Self.ExtrapolationDistance / math.sqrt(Speed)
-		end
-	end
-	Self.Reach[Index] = Reach
 end
 
 local function ComputeSegment(Self: Snapshots, Index: number)
@@ -185,14 +161,13 @@ local function Append(
 	A: number,
 	B: number,
 	C: number,
-	D: number,
-	Pin: number
+	D: number
 )
 	if Self.Last >= Self.Physical then
 		Compact(Self)
 	end
 	local Index = Self.Last + 1
-	Write(Self, Index, Time, X, Y, Z, VX, VY, VZ, A, B, C, D, Pin)
+	Write(Self, Index, Time, X, Y, Z, VX, VY, VZ, A, B, C, D)
 	Self.Last = Index
 	if Index > Self.First then
 		ComputeSegment(Self, Index)
@@ -245,8 +220,7 @@ local function Insert(
 		VY = (Y - Self.Y[Index]) * Inverse
 		VZ = (Z - Self.Z[Index]) * Inverse
 	end
-	Write(Self, Position, Time, X, Y, Z, VX, VY, VZ, A, B, C, D, 0)
-	Self.Reach[Position] = 0
+	Write(Self, Position, Time, X, Y, Z, VX, VY, VZ, A, B, C, D)
 	Self.Last = Last + 1
 	if Position > First then
 		ComputeSegment(Self, Position)
@@ -276,7 +250,7 @@ function Snapshots.Push(
 ): boolean
 	local Last = Self.Last
 	if Last < Self.First then
-		Append(Self, Time, X, Y, Z, 0, 0, 0, A, B, C, D, 0)
+		Append(Self, Time, X, Y, Z, 0, 0, 0, A, B, C, D)
 		return true
 	end
 	local Times = Self.Times
@@ -297,8 +271,7 @@ function Snapshots.Push(
 			Self.A[Last],
 			Self.B[Last],
 			Self.C[Last],
-			Self.D[Last],
-			1
+			Self.D[Last]
 		)
 		Last = Self.Last
 		LastTime = Self.Times[Last]
@@ -317,20 +290,8 @@ function Snapshots.Push(
 		A,
 		B,
 		C,
-		D,
-		0
+		D
 	)
-	local Index = Self.Last
-	local Middle = Index - 1
-	if Middle > Self.First and Self.Pin[Middle] == 0 then
-		local Before = Middle - 1
-		local Centered = 1 / (Self.Times[Index] - Self.Times[Before])
-		Self.VX[Middle] = (Self.X[Index] - Self.X[Before]) * Centered
-		Self.VY[Middle] = (Self.Y[Index] - Self.Y[Before]) * Centered
-		Self.VZ[Middle] = (Self.Z[Index] - Self.Z[Before]) * Centered
-		ComputeSegment(Self, Middle)
-		ComputeSegment(Self, Index)
-	end
 	return true
 end
 
@@ -342,21 +303,7 @@ function Snapshots.Sample(
 	local First = Self.First
 	local Last = Self.Last
 	local Times = Self.Times
-	local Newest = Times[Last]
-	if RenderTime >= Newest then
-		local Reach = Self.Reach[Last]
-		local Ahead = RenderTime - Newest
-		if Reach > 0 then
-			local Dt = if Ahead < Reach then Ahead else Reach
-			return Self.X[Last] + Self.VX[Last] * Dt,
-				Self.Y[Last] + Self.VY[Last] * Dt,
-				Self.Z[Last] + Self.VZ[Last] * Dt,
-				Self.A[Last],
-				Self.B[Last],
-				Self.C[Last],
-				Self.D[Last],
-				Ahead >= Reach
-		end
+	if RenderTime >= Times[Last] then
 		return Self.X[Last], Self.Y[Last], Self.Z[Last], Self.A[Last], Self.B[Last], Self.C[Last], Self.D[Last], true
 	end
 	if RenderTime <= Times[First] then

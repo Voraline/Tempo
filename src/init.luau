@@ -14,8 +14,6 @@ local Implementation = if IsServer then require(script.Server) else require(scri
 
 local Tempo = {}
 
-Tempo.Debugger = require(script.Debugger)
-
 function Tempo.Start(Overrides: { [string]: any }?)
 	(Implementation :: any).Start(Overrides)
 end

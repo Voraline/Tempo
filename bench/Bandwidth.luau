@@ -469,7 +469,6 @@ local function RunTempo(Config: Setup, Near: number, Far: number, Stride: number
 			LastX = -1e9,
 			LastZ = -1e9,
 			LastYaw = 0,
-			Moving = false,
 		}
 	end
 	local Arrivals: { [number]: { any } } = {}
@@ -487,14 +486,16 @@ local function RunTempo(Config: Setup, Near: number, Far: number, Stride: number
 			FarX = -1e9,
 			FarZ = -1e9,
 			FarYaw = 0,
-			NearMoving = false,
-			FarMoving = false,
-			Queue = {},
-			TickEntries = {},
+			Pending = false,
+			PendingTime = 0,
+			PendingX = 0,
+			PendingZ = 0,
+			PendingYaw = 0,
 			Full = if Mover.Owner == 0 then Config.MonsterFull else false,
+			Age = 0,
 			NearChanged = false,
 			FarChanged = false,
-			CurrentEntry = nil,
+			Slot = 0,
 		})
 	end
 	local Seen: { [number]: { [number]: boolean } } = {}
@@ -503,49 +504,9 @@ local function RunTempo(Config: Setup, Near: number, Far: number, Stride: number
 	end
 	local EntryBuffers: { buffer } = {}
 	local Outs: { buffer } = {}
-	local SlotCursors: { number } = {}
 	for Shard = 1, Workers do
-		EntryBuffers[Shard] = buffer.create(Codec.SlotSize * 4096)
+		EntryBuffers[Shard] = buffer.create(Codec.SlotSize * 64)
 		Outs[Shard] = buffer.create(1024)
-		SlotCursors[Shard] = 0
-	end
-	local function NewEntry(Entity: any, X: number, Z: number, Yaw: number, Age: number): any
-		local Shard = Entity.Shard
-		local Slot = SlotCursors[Shard]
-		SlotCursors[Shard] += Codec.SlotSize
-		local Body = Codec.BodyFlags(Entity.Mover.Id, X, 0, Z, Entity.Full)
-		if Entity.Full then
-			Codec.WriteBody(EntryBuffers[Shard], Slot, Entity.Mover.Id, X, 0, Z, Body, 0, 0, 0, 1)
-		else
-			Codec.WriteBody(EntryBuffers[Shard], Slot, Entity.Mover.Id, X, 0, Z, Body, Yaw, 0, 0, 0)
-		end
-		return { Entity = Entity, Slot = Slot, Age = Age, Body = Body }
-	end
-	local function Latest(Entity: any): any
-		local List = Entity.TickEntries
-		if #List > 0 then
-			return List[#List]
-		end
-		if not Entity.CurrentEntry then
-			Entity.CurrentEntry = NewEntry(Entity, Entity.X, Entity.Z, Entity.Yaw, 0)
-		end
-		return Entity.CurrentEntry
-	end
-	local function Place(Bins: { [number]: { any } }, Entry: any, Teleport: boolean)
-		local Flags = Entry.Body
-		if Teleport then
-			Flags += Codec.FlagTeleport
-		elseif Entry.Entity.Mover.Owner ~= 0 then
-			Flags += Codec.FlagAged
-		end
-		table.insert(Bins[Flags], Entry)
-	end
-	local function NewBins(): { [number]: { any } }
-		local Bins: { [number]: { any } } = {}
-		for Flags = 0, Codec.FlagCombinations - 1 do
-			Bins[Flags] = {}
-		end
-		return Bins
 	end
 	local TickIndex = 0
 	local NextTick = 0
@@ -561,9 +522,7 @@ local function RunTempo(Config: Setup, Near: number, Far: number, Stride: number
 				if State.NextReport < Time then
 					State.NextReport = Time + TickRate
 				end
-				local Moved = Differs(Mover.X, Mover.Z, Mover.Yaw, State.LastX, State.LastZ, State.LastYaw, 0.01)
-				if Moved or State.Moving then
-					State.Moving = Moved
+				if Differs(Mover.X, Mover.Z, Mover.Yaw, State.LastX, State.LastZ, State.LastYaw, 0.01) then
 					State.LastX, State.LastZ, State.LastYaw = Mover.X, Mover.Z, Mover.Yaw
 					local Body = Codec.BodyFlags(Mover.Id, Mover.X, 0, Mover.Z, false)
 					local Packet = buffer.create(Codec.HeaderSize + Codec.BodySize(Body) + 3)
@@ -586,11 +545,10 @@ local function RunTempo(Config: Setup, Near: number, Far: number, Stride: number
 		if Arrived then
 			Arrivals[Frame] = nil
 			for _, Item in Arrived do
-				local Queue = Entities[Item.Index].Queue
-				if #Queue >= 4 then
-					table.remove(Queue, 1)
-				end
-				table.insert(Queue, Item)
+				local Entity = Entities[Item.Index]
+				Entity.Pending = true
+				Entity.PendingTime = Item.Time
+				Entity.PendingX, Entity.PendingZ, Entity.PendingYaw = Item.X, Item.Z, Item.Yaw
 			end
 		end
 
@@ -601,107 +559,185 @@ local function RunTempo(Config: Setup, Near: number, Far: number, Stride: number
 			end
 			TickIndex += 1
 			local FarTick = TickIndex % Stride == 0
-			for Shard = 1, Workers do
-				SlotCursors[Shard] = 0
-			end
 			for _, Entity in Entities do
 				local Mover = Entity.Mover
-				table.clear(Entity.TickEntries)
-				Entity.CurrentEntry = nil
-				local function Process(X: number, Z: number, Yaw: number, Stamp: number)
-					local Changed = Differs(X, Z, Yaw, Entity.NearX, Entity.NearZ, Entity.NearYaw, 0.01)
-					if Changed then
-						Entity.NearX, Entity.NearZ, Entity.NearYaw = X, Z, Yaw
-						Entity.NearMoving = true
-					elseif Entity.NearMoving then
-						Entity.NearMoving = false
-					else
-						return
-					end
-					Entity.X, Entity.Z, Entity.Yaw = X, Z, Yaw
-					local Age = math.clamp(math.floor((Time - Stamp) * 1000 + 0.5), 0, 255)
-					table.insert(Entity.TickEntries, NewEntry(Entity, X, Z, Yaw, Age))
-				end
+				local Latest = false
+				local Stamp = Time
 				if Mover.Owner ~= 0 then
-					for _, Item in Entity.Queue do
-						Process(Item.X, Item.Z, Item.Yaw, Item.Time)
+					if Entity.Pending then
+						Latest = true
+						Entity.X, Entity.Z, Entity.Yaw = Entity.PendingX, Entity.PendingZ, Entity.PendingYaw
+						Stamp = Entity.PendingTime
+						Entity.Pending = false
 					end
-					table.clear(Entity.Queue)
 				else
-					Process(Mover.X, Mover.Z, Mover.Yaw, Time)
+					Latest = true
+					Entity.X, Entity.Z, Entity.Yaw = Mover.X, Mover.Z, Mover.Yaw
 				end
-				Entity.NearChanged = #Entity.TickEntries > 0
+				local NearChanged = false
+				if Latest then
+					NearChanged = Differs(Entity.X, Entity.Z, Entity.Yaw, Entity.NearX, Entity.NearZ, Entity.NearYaw, 0.01)
+					if NearChanged then
+						Entity.NearX, Entity.NearZ, Entity.NearYaw = Entity.X, Entity.Z, Entity.Yaw
+						Entity.Age = math.clamp(math.floor((Time - Stamp) * 1000 + 0.5), 0, 255)
+					end
+				end
 				local FarChanged = false
 				if FarTick then
-					if Differs(Entity.X, Entity.Z, Entity.Yaw, Entity.FarX, Entity.FarZ, Entity.FarYaw, 0.01) then
-						FarChanged = true
+					FarChanged = Differs(Entity.X, Entity.Z, Entity.Yaw, Entity.FarX, Entity.FarZ, Entity.FarYaw, 0.01)
+					if FarChanged then
 						Entity.FarX, Entity.FarZ, Entity.FarYaw = Entity.X, Entity.Z, Entity.Yaw
-						Entity.FarMoving = true
-					elseif Entity.FarMoving then
-						FarChanged = true
-						Entity.FarMoving = false
+						if not NearChanged then
+							Entity.Age = 0
+						end
 					end
 				end
+				Entity.NearChanged = NearChanged
 				Entity.FarChanged = FarChanged
+				Entity.Encoded = false
 			end
 			for Shard = 1, Workers do
 				local EntryBuffer = EntryBuffers[Shard]
 				local Out = Outs[Shard]
+				local SlotCursor = 0
+				for Viewer = 1, (if Broadcast then 0 else PlayerCount) do
+					local ViewerMover = Movers[Viewer]
+					local Bins: { [number]: { any } } = {}
+					for Flags = 0, Codec.FlagCombinations - 1 do
+						Bins[Flags] = {}
+					end
+					for _, Entity in Entities do
+						local Mover = Entity.Mover
+						if Entity.Shard == Shard and Mover.Owner ~= Viewer then
+							local DX = Entity.X - ViewerMover.X
+							local DZ = Entity.Z - ViewerMover.Z
+							local Gap = math.sqrt(DX * DX + DZ * DZ)
+							local Known = Seen[Viewer][Mover.Id]
+							if Gap <= Far or (Known and Gap <= Far + 25) then
+								local Send = false
+								local Teleport = false
+								if not Known then
+									Send = true
+									Teleport = true
+									Seen[Viewer][Mover.Id] = true
+								elseif Gap <= Near then
+									Send = Entity.NearChanged
+								else
+									Send = Entity.FarChanged
+								end
+								if Send then
+									if not Entity.Encoded then
+										Entity.Encoded = true
+										Entity.Slot = SlotCursor
+										SlotCursor += Codec.SlotSize
+										Entity.Body = Codec.BodyFlags(Mover.Id, Entity.X, 0, Entity.Z, Entity.Full)
+										if Entity.Full then
+											Codec.WriteBody(EntryBuffer, Entity.Slot, Mover.Id, Entity.X, 0, Entity.Z, Entity.Body, 0, 0, 0, 1)
+										else
+											Codec.WriteBody(EntryBuffer, Entity.Slot, Mover.Id, Entity.X, 0, Entity.Z, Entity.Body, Entity.Yaw, 0, 0, 0)
+										end
+									end
+									local Flags = Entity.Body
+									if Teleport then
+										Flags += Codec.FlagTeleport
+									elseif Mover.Owner ~= 0 then
+										Flags += Codec.FlagAged
+									end
+									table.insert(Bins[Flags], Entity)
+								end
+							elseif Known then
+								Seen[Viewer][Mover.Id] = nil
+							end
+						end
+					end
+					local OutCursor = 0
+					local function Emit()
+						if OutCursor > 0 then
+							Counts.DownBytes += OutCursor
+							Counts.DownPackets += 1
+							OutCursor = 0
+						end
+					end
+					for Flags = 0, Codec.FlagCombinations - 1 do
+						local Bin = Bins[Flags]
+						local Total = #Bin
+						if Total > 0 then
+							local Size = Codec.EntrySize(Flags)
+							local Aged = bit32.band(Flags, Codec.FlagAged) ~= 0
+							local BodySize = Codec.BodySize(Flags)
+							local Index = 1
+							while Index <= Total do
+								local Fit = (Codec.MaxPacketSize - OutCursor - Codec.HeaderSize) // Size
+								if Fit < 1 then
+									Emit()
+									Fit = (Codec.MaxPacketSize - Codec.HeaderSize) // Size
+								end
+								local Count = math.min(Fit, Total - Index + 1, 255)
+								Codec.WriteHeader(Out, OutCursor, Time, Flags, Count)
+								OutCursor += Codec.HeaderSize
+								for Step = 0, Count - 1 do
+									local Entity = Bin[Index + Step]
+									buffer.copy(Out, OutCursor, EntryBuffer, Entity.Slot, BodySize)
+									if Aged then
+										buffer.writeu8(Out, OutCursor + BodySize, Entity.Age)
+									end
+									OutCursor += Size
+								end
+								Counts.Entries += Count
+								Index += Count
+							end
+						end
+					end
+					Emit()
+				end
 				if Broadcast then
-					local Shared = NewBins()
+					local function Place(Bins: { [number]: { any } }, Entity: any, Teleport: boolean)
+						if not Entity.Encoded then
+							Entity.Encoded = true
+							Entity.Slot = SlotCursor
+							SlotCursor += Codec.SlotSize
+							Entity.Body = Codec.BodyFlags(Entity.Mover.Id, Entity.X, 0, Entity.Z, Entity.Full)
+							if Entity.Full then
+								Codec.WriteBody(EntryBuffer, Entity.Slot, Entity.Mover.Id, Entity.X, 0, Entity.Z, Entity.Body, 0, 0, 0, 1)
+							else
+								Codec.WriteBody(EntryBuffer, Entity.Slot, Entity.Mover.Id, Entity.X, 0, Entity.Z, Entity.Body, Entity.Yaw, 0, 0, 0)
+							end
+						end
+						local Flags = Entity.Body
+						if Teleport then
+							Flags += Codec.FlagTeleport
+						elseif Entity.Mover.Owner ~= 0 then
+							Flags += Codec.FlagAged
+						end
+						table.insert(Bins[Flags], Entity)
+					end
+					local Shared: { [number]: { any } } = {}
+					for Flags = 0, Codec.FlagCombinations - 1 do
+						Shared[Flags] = {}
+					end
 					for _, Entity in Entities do
 						if Entity.Shard == Shard and Entity.NearChanged then
-							for _, Entry in Entity.TickEntries do
-								Place(Shared, Entry, false)
-							end
+							Place(Shared, Entity, false)
 						end
 					end
 					WriteBins(Shared, EntryBuffer, Out, Time, Counts, PlayerCount)
 					for Viewer = 1, PlayerCount do
-						local Catchup = NewBins()
+						local Catchup: { [number]: { any } } = {}
+						for Flags = 0, Codec.FlagCombinations - 1 do
+							Catchup[Flags] = {}
+						end
 						local Any = false
 						for _, Entity in Entities do
 							local Id = Entity.Mover.Id
 							if Entity.Shard == Shard and Entity.Mover.Owner ~= Viewer and not Seen[Viewer][Id] then
 								Seen[Viewer][Id] = true
-								Place(Catchup, Latest(Entity), true)
+								Place(Catchup, Entity, true)
 								Any = true
 							end
 						end
 						if Any then
 							WriteBins(Catchup, EntryBuffer, Out, Time, Counts, 1)
 						end
-					end
-				else
-					for Viewer = 1, PlayerCount do
-						local ViewerMover = Movers[Viewer]
-						local Bins = NewBins()
-						for _, Entity in Entities do
-							local Mover = Entity.Mover
-							if Entity.Shard == Shard and Mover.Owner ~= Viewer then
-								local DX = Entity.X - ViewerMover.X
-								local DZ = Entity.Z - ViewerMover.Z
-								local Gap = math.sqrt(DX * DX + DZ * DZ)
-								local Known = Seen[Viewer][Mover.Id]
-								if Gap <= Far or (Known and Gap <= Far + 25) then
-									if not Known then
-										Seen[Viewer][Mover.Id] = true
-										Place(Bins, Latest(Entity), true)
-									elseif Gap <= Near then
-										if Entity.NearChanged then
-											for _, Entry in Entity.TickEntries do
-												Place(Bins, Entry, false)
-											end
-										end
-									elseif Entity.FarChanged then
-										Place(Bins, Latest(Entity), false)
-									end
-								elseif Known then
-									Seen[Viewer][Mover.Id] = nil
-								end
-							end
-						end
-						WriteBins(Bins, EntryBuffer, Out, Time, Counts, 1)
 					end
 				end
 			end

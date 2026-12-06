@@ -36,7 +36,6 @@ function Pool.new(Template: Actor, Count: number): Pool
 			task.wait()
 		end
 	end
-	Template:Destroy()
 	return setmetatable({ Actors = Actors, Count = Count }, Pool)
 end
 

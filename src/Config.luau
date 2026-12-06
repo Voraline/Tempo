@@ -4,7 +4,7 @@ local Types = require(script.Parent.Types)
 local Config = {}
 
 Config.Defaults = {
-	WorkerCount = 3,
+	WorkerCount = 2,
 	TickRate = 1 / 20,
 	NearDistance = 250,
 	FarDistance = 600,
@@ -27,11 +27,6 @@ Config.Defaults = {
 	WorldOriginY = 0,
 	WorldOriginZ = 0,
 	WorldRadius = 0,
-	MaxExtrapolation = 0.1,
-	MaxExtrapolationDistance = 4,
-	MaxRewind = 0.5,
-	RelayBacklog = 4,
-	Debug = false,
 }
 
 local Limits: { [string]: { number } } = {
@@ -52,10 +47,6 @@ local Limits: { [string]: { number } } = {
 	ReportTimeout = { 0.05, 5 },
 	ClockInterval = { 0.25, 30 },
 	WorldRadius = { 0, 1e6 },
-	MaxExtrapolation = { 0, 0.5 },
-	MaxExtrapolationDistance = { 0, 100 },
-	MaxRewind = { 0.05, 5 },
-	RelayBacklog = { 1, 16 },
 }
 
 function Config.Merge(Overrides: { [string]: any }?): Types.Config

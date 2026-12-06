@@ -1,6 +1,6 @@
 --!native
 local Actor = script:GetActor()
-if not Actor then
+if not Actor or not Actor:GetAttribute("TempoShard") then
 	return
 end
 
@@ -13,7 +13,6 @@ local Transform = require(Root.Transform)
 local Types = require(Root.Types)
 
 local Topics = Protocol.Topics
-local Shard = Actor:GetAttribute(Protocol.ShardAttribute) :: number
 
 type Entity = {
 	Id: number,
@@ -22,7 +21,6 @@ type Entity = {
 	Full: boolean,
 	Owner: number,
 	Paused: boolean,
-	Mounted: number,
 	Current: CFrame,
 	NearRef: CFrame,
 	FarRef: CFrame,
@@ -31,18 +29,17 @@ type Entity = {
 	Z: number,
 	NearChanged: boolean,
 	FarChanged: boolean,
-	NearMoving: boolean,
-	FarMoving: boolean,
 	TeleportNear: boolean,
 	TeleportFar: boolean,
-	QueueFrames: { CFrame },
-	QueueTimes: { number },
-	QueueCount: number,
+	Pending: boolean,
+	PendingCFrame: CFrame,
+	PendingTime: number,
 	LastReport: number,
 	LastReportTime: number,
-	FirstEntry: number,
-	LastEntry: number,
-	CurrentEntry: number,
+	Age: number,
+	BodyFlags: number,
+	Slot: number,
+	EncodedTick: number,
 	HistoryTimes: any,
 	HistoryPositions: any,
 	HistoryRotations: any,
@@ -64,9 +61,7 @@ type Viewer = {
 local Settings: Types.Config
 local StateRemote: UnreliableRemoteEvent
 local ReportRemote: UnreliableRemoteEvent
-local StatsTable: any
 local Offset = 0
-local Debug = false
 
 local Entities: { [number]: Entity } = {}
 local Order: { Entity } = {}
@@ -75,33 +70,23 @@ local ViewerList: { Viewer } = {}
 
 local TickIndex = 0
 local NextTick = 0
-local NextStats = 0
+local SlotCursor = 0
 local EntryBuffer = buffer.create(Codec.SlotSize * 256)
-local EntryCount = 0
-local EntryEntity: { Entity } = {}
-local EntrySlot: { number } = {}
-local EntryAge: { number } = {}
-local EntryBody: { number } = {}
 local Out = buffer.create(1024)
 local OutCursor = 0
 local Outbox: { { Player: Player?, Packet: buffer } } = {}
 local OutboxCount = 0
-local Bins: { { number } } = {}
+local Bins: { { Entity } } = {}
 local BinCounts: { number } = {}
 for Flags = 0, Codec.FlagCombinations - 1 do
 	Bins[Flags] = {}
 	BinCounts[Flags] = 0
 end
-local Budgets: { [Player]: { Tokens: number, Stamp: number } } = setmetatable({}, { __mode = "k" }) :: any
-
-local Counters = { Ticks = 0, TickTime = 0, Packets = 0, Bytes = 0, Entries = 0, Accepted = 0, Rejected = 0, Limited = 0 }
 
 local PositionEpsilonSquared = 0
 local NearSquared = 0
 local FarSquared = 0
 local LeaveSquared = 0
-local ReportRate = 0
-local ReportBurst = 0
 
 local function Configure(Value: Types.Config)
 	Settings = Value
@@ -110,9 +95,6 @@ local function Configure(Value: Types.Config)
 	FarSquared = Value.FarDistance * Value.FarDistance
 	local Leave = Value.FarDistance + Value.LeaveMargin
 	LeaveSquared = Leave * Leave
-	ReportRate = 4 / Value.TickRate
-	ReportBurst = ReportRate * 0.5
-	Debug = Value.Debug
 end
 
 local function PushHistory(Entity: Entity, Time: number, Source: CFrame)
@@ -131,37 +113,11 @@ local function PushHistory(Entity: Entity, Time: number, Source: CFrame)
 	Entity.History.Count = Entity.HistoryCount
 end
 
-local function NewEntry(Entity: Entity, X: number, Y: number, Z: number, Frame: CFrame, Age: number): number
-	EntryCount += 1
-	local Index = EntryCount
-	local Slot = (Index - 1) * Codec.SlotSize
-	if Slot + Codec.SlotSize > buffer.len(EntryBuffer) then
-		local Bigger = buffer.create(buffer.len(EntryBuffer) * 2)
-		buffer.copy(Bigger, 0, EntryBuffer)
-		EntryBuffer = Bigger
+local function EnsureEntryCapacity()
+	local Needed = (#Order + 1) * Codec.SlotSize
+	if buffer.len(EntryBuffer) < Needed then
+		EntryBuffer = buffer.create(Needed * 2)
 	end
-	local Body = Codec.BodyFlags(Entity.Id, X, Y, Z, Entity.Full)
-	if Entity.Full then
-		local A, B, C, D = Transform.GetQuaternion(Frame)
-		Codec.WriteBody(EntryBuffer, Slot, Entity.Id, X, Y, Z, Body, A, B, C, D)
-	else
-		Codec.WriteBody(EntryBuffer, Slot, Entity.Id, X, Y, Z, Body, Transform.GetYaw(Frame), 0, 0, 0)
-	end
-	EntryEntity[Index] = Entity
-	EntrySlot[Index] = Slot
-	EntryAge[Index] = Age
-	EntryBody[Index] = Body
-	return Index
-end
-
-local function LatestEntry(Entity: Entity): number
-	if Entity.LastEntry ~= 0 then
-		return Entity.LastEntry
-	end
-	if Entity.CurrentEntry == 0 then
-		Entity.CurrentEntry = NewEntry(Entity, Entity.X, Entity.Y, Entity.Z, Entity.Current, 0)
-	end
-	return Entity.CurrentEntry
 end
 
 local function MarkViewersDirty()
@@ -199,7 +155,6 @@ local function AddEntity(Id: number, Part: BasePart, Full: boolean, Owner: numbe
 		Full = Full,
 		Owner = Owner,
 		Paused = Paused,
-		Mounted = 0,
 		Current = Current,
 		NearRef = Current,
 		FarRef = Current,
@@ -208,18 +163,17 @@ local function AddEntity(Id: number, Part: BasePart, Full: boolean, Owner: numbe
 		Z = Position.Z,
 		NearChanged = false,
 		FarChanged = false,
-		NearMoving = false,
-		FarMoving = false,
 		TeleportNear = false,
 		TeleportFar = false,
-		QueueFrames = {},
-		QueueTimes = {},
-		QueueCount = 0,
+		Pending = false,
+		PendingCFrame = Current,
+		PendingTime = 0,
 		LastReport = os.clock(),
 		LastReportTime = 0,
-		FirstEntry = 0,
-		LastEntry = 0,
-		CurrentEntry = 0,
+		Age = 0,
+		BodyFlags = 0,
+		Slot = 0,
+		EncodedTick = -1,
 		HistoryTimes = History.T,
 		HistoryPositions = History.P,
 		HistoryRotations = History.R,
@@ -230,76 +184,85 @@ local function AddEntity(Id: number, Part: BasePart, Full: boolean, Owner: numbe
 	Entities[Id] = Entity
 	Order[Entity.Index] = Entity
 	MarkViewersDirty()
+	EnsureEntryCapacity()
 	PushHistory(Entity, os.clock() + Offset, Current)
 end
 
-local function ProcessSample(Entity: Entity, Frame: CFrame, Stamp: number, Time: number): boolean
-	local Previous = Entity.Current
-	Entity.Current = Frame
-	local Position = Frame.Position
-	local X, Y, Z = Position.X, Position.Y, Position.Z
-	Entity.X, Entity.Y, Entity.Z = X, Y, Z
-	local Teleport = Entity.TeleportNear
-	local Changed = Teleport or Transform.HasChanged(Frame, Entity.NearRef, PositionEpsilonSquared, Settings.RotationEpsilon)
-	if Changed then
-		Entity.NearRef = Frame
-		Entity.NearMoving = not Teleport
-		if Teleport then
-			PushHistory(Entity, Stamp - 0.001, Previous)
-		end
-		PushHistory(Entity, Stamp, Frame)
-	elseif Entity.NearMoving then
-		Entity.NearMoving = false
-	else
-		return false
-	end
-	local Age = math.clamp(math.floor((Time - Stamp) * 1000 + 0.5), 0, 255)
-	local Index = NewEntry(Entity, X, Y, Z, Frame, Age)
-	if Entity.FirstEntry == 0 then
-		Entity.FirstEntry = Index
-	end
-	Entity.LastEntry = Index
-	return true
-end
-
 local function Sample(Entity: Entity, Time: number, Clock: number, FarTick: boolean)
-	Entity.FirstEntry = 0
-	Entity.LastEntry = 0
-	Entity.CurrentEntry = 0
-	if Entity.Mounted ~= 0 then
-		Entity.NearChanged = false
-		Entity.FarChanged = false
-		return
-	end
+	local Latest: CFrame? = nil
+	local Stamp = Time
 	if Entity.Owner ~= 0 then
-		local Count = Entity.QueueCount
-		if Count > 0 then
-			for Index = 1, Count do
-				ProcessSample(Entity, Entity.QueueFrames[Index], Entity.QueueTimes[Index], Time)
-			end
-			Entity.QueueCount = 0
+		if Entity.Pending then
+			Latest = Entity.PendingCFrame
+			Stamp = Entity.PendingTime
+			Entity.Pending = false
 		elseif Clock - Entity.LastReport > Settings.ReportTimeout and Entity.Part.Parent then
-			ProcessSample(Entity, Entity.Part.CFrame, Time, Time)
+			Latest = Entity.Part.CFrame
 		end
 	elseif not Entity.Paused and Entity.Part.Parent then
-		ProcessSample(Entity, Entity.Part.CFrame, Time, Time)
+		Latest = Entity.Part.CFrame
 	end
-	Entity.NearChanged = Entity.LastEntry ~= 0 or Entity.TeleportNear
-	local FarChanged = false
-	if FarTick then
-		FarChanged = Entity.TeleportFar
-		if Transform.HasChanged(Entity.Current, Entity.FarRef, PositionEpsilonSquared, Settings.RotationEpsilon) then
-			FarChanged = true
-			Entity.FarRef = Entity.Current
-			Entity.FarMoving = true
-		elseif Entity.FarMoving then
-			FarChanged = true
-			Entity.FarMoving = false
-		elseif FarChanged then
-			Entity.FarRef = Entity.Current
+	local NearChanged = Entity.TeleportNear
+	local FarChanged = FarTick and Entity.TeleportFar
+	if Latest then
+		local Previous = Entity.Current
+		Entity.Current = Latest
+		local Position = Latest.Position
+		Entity.X, Entity.Y, Entity.Z = Position.X, Position.Y, Position.Z
+		if not NearChanged then
+			NearChanged = Transform.HasChanged(Latest, Entity.NearRef, PositionEpsilonSquared, Settings.RotationEpsilon)
+		end
+		if NearChanged then
+			Entity.NearRef = Latest
+			Entity.Age = math.clamp(math.floor((Time - Stamp) * 1000 + 0.5), 0, 255)
+			if Entity.TeleportNear then
+				PushHistory(Entity, Stamp - 0.001, Previous)
+			end
+			PushHistory(Entity, Stamp, Latest)
 		end
 	end
+	if FarTick then
+		if not FarChanged then
+			FarChanged = Transform.HasChanged(Entity.Current, Entity.FarRef, PositionEpsilonSquared, Settings.RotationEpsilon)
+		end
+		if FarChanged then
+			Entity.FarRef = Entity.Current
+			if not NearChanged then
+				Entity.Age = 0
+			end
+		end
+	end
+	Entity.NearChanged = NearChanged
 	Entity.FarChanged = FarChanged
+end
+
+local function EnsureEncoded(Entity: Entity)
+	if Entity.EncodedTick == TickIndex then
+		return
+	end
+	Entity.EncodedTick = TickIndex
+	Entity.Slot = SlotCursor
+	SlotCursor += Codec.SlotSize
+	local Flags = Codec.BodyFlags(Entity.Id, Entity.X, Entity.Y, Entity.Z, Entity.Full)
+	Entity.BodyFlags = Flags
+	if Entity.Full then
+		local A, B, C, D = Transform.GetQuaternion(Entity.Current)
+		Codec.WriteBody(EntryBuffer, Entity.Slot, Entity.Id, Entity.X, Entity.Y, Entity.Z, Flags, A, B, C, D)
+	else
+		Codec.WriteBody(
+			EntryBuffer,
+			Entity.Slot,
+			Entity.Id,
+			Entity.X,
+			Entity.Y,
+			Entity.Z,
+			Flags,
+			Transform.GetYaw(Entity.Current),
+			0,
+			0,
+			0
+		)
+	end
 end
 
 local function Emit(Player: Player?)
@@ -315,10 +278,6 @@ local function Emit(Player: Player?)
 		Item.Packet = Packet
 	else
 		Outbox[OutboxCount] = { Player = Player, Packet = Packet }
-	end
-	if Debug then
-		Counters.Packets += 1
-		Counters.Bytes += OutCursor
 	end
 	OutCursor = 0
 end
@@ -342,15 +301,12 @@ local function WriteGroups(Player: Player?, TickTime: number)
 				Codec.WriteHeader(Out, OutCursor, TickTime, Flags, Count)
 				OutCursor += Codec.HeaderSize
 				for Step = 0, Count - 1 do
-					local Entry = Bin[Index + Step]
-					buffer.copy(Out, OutCursor, EntryBuffer, EntrySlot[Entry], BodySize)
+					local Entity = Bin[Index + Step]
+					buffer.copy(Out, OutCursor, EntryBuffer, Entity.Slot, BodySize)
 					if Aged then
-						buffer.writeu8(Out, OutCursor + BodySize, EntryAge[Entry])
+						buffer.writeu8(Out, OutCursor + BodySize, Entity.Age)
 					end
 					OutCursor += Size
-				end
-				if Debug then
-					Counters.Entries += Count
 				end
 				Index += Count
 			end
@@ -365,34 +321,24 @@ local function ClearBins()
 	end
 end
 
-local function AddToBin(Entry: number, Teleport: boolean)
-	local Flags = EntryBody[Entry]
+local function AddToBin(Entity: Entity, Teleport: boolean)
+	EnsureEncoded(Entity)
+	local Flags = Entity.BodyFlags
 	if Teleport then
 		Flags += Codec.FlagTeleport
-	elseif EntryEntity[Entry].Owner ~= 0 then
+	elseif Entity.Owner ~= 0 then
 		Flags += Codec.FlagAged
 	end
 	local Total = BinCounts[Flags] + 1
 	BinCounts[Flags] = Total
-	Bins[Flags][Total] = Entry
-end
-
-local function AddNear(Entity: Entity)
-	if Entity.TeleportNear then
-		AddToBin(LatestEntry(Entity), true)
-		return
-	end
-	for Entry = Entity.FirstEntry, Entity.LastEntry do
-		AddToBin(Entry, false)
-	end
+	Bins[Flags][Total] = Entity
 end
 
 local function Tick()
-	local Started = if Debug then os.clock() else 0
 	local Clock = os.clock()
 	local TickTime = Clock + Offset
 	TickIndex += 1
-	EntryCount = 0
+	SlotCursor = 0
 	OutboxCount = 0
 	local FarTick = TickIndex % Settings.FarStride == 0
 	local Count = #Order
@@ -404,7 +350,7 @@ local function Tick()
 		for Index = 1, Count do
 			local Entity = Order[Index]
 			if Entity.NearChanged then
-				AddNear(Entity)
+				AddToBin(Entity, Entity.TeleportNear)
 			end
 		end
 		WriteGroups(nil, TickTime)
@@ -417,9 +363,9 @@ local function Tick()
 				ClearBins()
 				for Index = 1, Count do
 					local Entity = Order[Index]
-					if Entity.Owner ~= UserId and Entity.Mounted == 0 and not Seen[Entity.Id] then
+					if Entity.Owner ~= UserId and not Seen[Entity.Id] then
 						Seen[Entity.Id] = true
-						AddToBin(LatestEntry(Entity), true)
+						AddToBin(Entity, true)
 					end
 				end
 				WriteGroups(Viewer.Player, TickTime)
@@ -433,7 +379,7 @@ local function Tick()
 			ClearBins()
 			for Index = 1, Count do
 				local Entity = Order[Index]
-				if Entity.Owner ~= UserId and Entity.Mounted == 0 then
+				if Entity.Owner ~= UserId then
 					local DX = Entity.X - Viewer.X
 					local DY = Entity.Y - Viewer.Y
 					local DZ = Entity.Z - Viewer.Z
@@ -441,15 +387,23 @@ local function Tick()
 					local Id = Entity.Id
 					local Known = Seen[Id]
 					if Distance <= FarSquared or (Known and Distance <= LeaveSquared) then
+						local Send = false
+						local Teleport = false
 						if not Known then
+							Send = true
+							Teleport = true
 							Seen[Id] = true
-							AddToBin(LatestEntry(Entity), true)
 						elseif Distance <= NearSquared then
 							if Entity.NearChanged then
-								AddNear(Entity)
+								Send = true
+								Teleport = Entity.TeleportNear
 							end
 						elseif Entity.FarChanged then
-							AddToBin(LatestEntry(Entity), Entity.TeleportFar)
+							Send = true
+							Teleport = Entity.TeleportFar
+						end
+						if Send then
+							AddToBin(Entity, Teleport)
 						end
 					elseif Known then
 						Seen[Id] = nil
@@ -478,49 +432,10 @@ local function Tick()
 			end
 		end
 	end
-	if Debug then
-		Counters.Ticks += 1
-		Counters.TickTime += os.clock() - Started
-	end
-end
-
-local function FlushStats(Clock: number)
-	if Clock < NextStats then
-		return
-	end
-	local Window = 1 - math.min(0, NextStats - Clock)
-	NextStats = Clock + 1
-	if Debug and StatsTable then
-		StatsTable[Shard] = SharedTable.new({
-			Entities = #Order,
-			Viewers = #ViewerList,
-			Ticks = Counters.Ticks,
-			TickTime = Counters.TickTime,
-			Packets = Counters.Packets,
-			Bytes = Counters.Bytes,
-			Entries = Counters.Entries,
-			Accepted = Counters.Accepted,
-			Rejected = Counters.Rejected,
-			Limited = Counters.Limited,
-			Window = Window,
-			Stamp = Clock,
-		})
-	end
-	Counters.Ticks = 0
-	Counters.TickTime = 0
-	Counters.Packets = 0
-	Counters.Bytes = 0
-	Counters.Entries = 0
-	Counters.Accepted = 0
-	Counters.Rejected = 0
-	Counters.Limited = 0
 end
 
 local function OnHeartbeat()
 	local Clock = os.clock()
-	if Debug then
-		FlushStats(Clock)
-	end
 	if Clock < NextTick then
 		return
 	end
@@ -533,22 +448,7 @@ local function OnReport(Player: Player, Packet: any)
 		return
 	end
 	local Length = buffer.len(Packet)
-	if Length > Codec.MaxPacketSize or Length < Codec.HeaderSize then
-		return
-	end
 	local Clock = os.clock()
-	local Budget = Budgets[Player]
-	if not Budget then
-		Budget = { Tokens = ReportBurst, Stamp = Clock }
-		Budgets[Player] = Budget
-	end
-	Budget.Tokens = math.min(ReportBurst, Budget.Tokens + (Clock - Budget.Stamp) * ReportRate)
-	Budget.Stamp = Clock
-	if Budget.Tokens < 1 then
-		Counters.Limited += 1
-		return
-	end
-	Budget.Tokens -= 1
 	local Now = Clock + Offset
 	local UserId = Player.UserId
 	local Cursor = 0
@@ -570,11 +470,9 @@ local function OnReport(Player: Player, Packet: any)
 			local Id, X, Y, Z, A, B, C, D = Codec.ReadBody(Packet, Cursor, Flags)
 			Cursor += Size
 			local Entity = Entities[Id]
-			local Accepted = false
 			if
 				Entity
 				and Entity.Owner == UserId
-				and Entity.Mounted == 0
 				and Entity.Full == Full
 				and Time > Entity.LastReportTime + Settings.TickRate * 0.25
 			then
@@ -585,48 +483,28 @@ local function OnReport(Player: Player, Packet: any)
 					local Tolerance = Settings.ReportTolerance + Speed * Settings.ReportSpeedFactor
 					local Delta = Vector3.new(X, Y, Z) - Reference
 					if Delta.Magnitude <= Tolerance then
-						local Queued = Entity.QueueCount
-						if Queued >= Settings.RelayBacklog then
-							table.remove(Entity.QueueFrames, 1)
-							table.remove(Entity.QueueTimes, 1)
-							Queued -= 1
-						end
-						Queued += 1
-						Entity.QueueFrames[Queued] = Transform.Build(X, Y, Z, Full, A, B, C, D)
-						Entity.QueueTimes[Queued] = Time
-						Entity.QueueCount = Queued
+						Entity.PendingCFrame = Transform.Build(X, Y, Z, Full, A, B, C, D)
+						Entity.PendingTime = Time
 						Entity.LastReportTime = Time
 						Entity.LastReport = Clock
-						Accepted = true
+						Entity.Pending = true
 					end
-				end
-			end
-			if Debug then
-				if Accepted then
-					Counters.Accepted += 1
-				else
-					Counters.Rejected += 1
 				end
 			end
 		end
 	end
 end
 
-Actor:BindToMessage(
-	Topics.Init,
-	function(Value: Types.Config, State: UnreliableRemoteEvent, Report: UnreliableRemoteEvent, OffsetValue: number, Stats: any)
-		Configure(Value)
-		Codec.SetWorld(Value.WorldOriginX, Value.WorldOriginY, Value.WorldOriginZ, Value.WorldRadius)
-		StateRemote = State
-		ReportRemote = Report
-		StatsTable = Stats
-		Offset = OffsetValue
-		NextTick = os.clock() + Value.TickRate
-		NextStats = os.clock() + 1
-		ReportRemote.OnServerEvent:ConnectParallel(OnReport)
-		RunService.Heartbeat:ConnectParallel(OnHeartbeat)
-	end
-)
+Actor:BindToMessage(Topics.Init, function(Value: Types.Config, State: UnreliableRemoteEvent, Report: UnreliableRemoteEvent, OffsetValue: number)
+	Configure(Value)
+	Codec.SetWorld(Value.WorldOriginX, Value.WorldOriginY, Value.WorldOriginZ, Value.WorldRadius)
+	StateRemote = State
+	ReportRemote = Report
+	Offset = OffsetValue
+	NextTick = os.clock() + Value.TickRate
+	ReportRemote.OnServerEvent:ConnectParallel(OnReport)
+	RunService.Heartbeat:ConnectParallel(OnHeartbeat)
+end)
 
 Actor:BindToMessageParallel(Topics.Add, AddEntity)
 
@@ -636,7 +514,7 @@ Actor:BindToMessageParallel(Topics.Owner, function(Id: number, Owner: number)
 	local Entity = Entities[Id]
 	if Entity then
 		Entity.Owner = Owner
-		Entity.QueueCount = 0
+		Entity.Pending = false
 		for _, Viewer in ViewerList do
 			Viewer.Seen[Id] = nil
 		end
@@ -659,29 +537,6 @@ Actor:BindToMessageParallel(Topics.Pause, function(Id: number, Paused: boolean)
 	end
 end)
 
-Actor:BindToMessageParallel(Topics.Mount, function(Id: number, ParentId: number)
-	local Entity = Entities[Id]
-	if not Entity then
-		return
-	end
-	Entity.Mounted = ParentId
-	Entity.QueueCount = 0
-	Entity.NearMoving = false
-	Entity.FarMoving = false
-	if ParentId == 0 then
-		local Frame = Entity.Part.CFrame
-		Entity.Current = Frame
-		Entity.NearRef = Frame
-		Entity.FarRef = Frame
-		Entity.TeleportNear = true
-		Entity.TeleportFar = true
-		for _, Viewer in ViewerList do
-			Viewer.Seen[Id] = nil
-		end
-		MarkViewersDirty()
-	end
-end)
-
 Actor:BindToMessageParallel(Topics.Resync, function(UserId: number, Id: number)
 	local Viewer = Viewers[UserId]
 	if Viewer then
@@ -692,10 +547,6 @@ end)
 
 Actor:BindToMessageParallel(Topics.Offset, function(Value: number)
 	Offset = Value
-end)
-
-Actor:BindToMessageParallel(Topics.Debug, function(Enabled: boolean)
-	Debug = Enabled
 end)
 
 Actor:BindToMessageParallel(Topics.Viewers, function(List: { { UserId: number, Player: Player, X: number, Y: number, Z: number } })
