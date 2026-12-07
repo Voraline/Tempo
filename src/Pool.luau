@@ -27,6 +27,7 @@ function Pool.new(Template: Actor, Count: number): Pool
 		Main.Disabled = false
 		Actors[Shard] = Worker
 	end
+	Template:Destroy()
 	local Deadline = os.clock() + 15
 	for _, Worker in Actors do
 		while not Worker:GetAttribute(Protocol.ReadyAttribute) do
