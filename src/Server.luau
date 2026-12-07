@@ -21,6 +21,7 @@ local Settings: Types.Config
 local Workers: Pool.Pool
 local Remotes: Folder
 local Started = false
+local Ready = false
 local Handles: { [number]: Types.Handle } = {}
 local ByInstance: { [BasePart]: Types.Handle } = {}
 local Histories: { [number]: any } = {}
@@ -231,6 +232,9 @@ end
 
 function Server.Register(Target: Instance, Options: Types.Options?): Types.Handle
 	assert(Started, "Tempo.Start must be called before Register")
+	while not Ready do
+		task.wait()
+	end
 	local Part = ResolvePart(Target)
 	assert(not ByInstance[Part], "Tempo: instance is already registered")
 	local Id = AllocateId()
@@ -372,6 +376,7 @@ function Server.Start(Overrides: { [string]: any }?)
 		Remotes:FindFirstChild("Report"),
 		Clock.Offset
 	)
+	Ready = true
 
 	local Resync = Remotes:FindFirstChild("Resync") :: RemoteEvent
 	Resync.OnServerEvent:Connect(function(Player: Player, Ids: any)
