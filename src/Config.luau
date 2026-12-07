@@ -4,7 +4,6 @@ local Types = require(script.Parent.Types)
 local Config = {}
 
 Config.Defaults = {
-	WorkerCount = 2,
 	TickRate = 1 / 20,
 	NearDistance = 250,
 	FarDistance = 600,
@@ -30,7 +29,6 @@ Config.Defaults = {
 }
 
 local Limits: { [string]: { number } } = {
-	WorkerCount = { 1, 16 },
 	TickRate = { 1 / 60, 1 / 5 },
 	NearDistance = { 1, 1e6 },
 	FarDistance = { 1, 1e6 },
@@ -70,7 +68,6 @@ function Config.Merge(Overrides: { [string]: any }?): Types.Config
 	if Result.MaxBuffer < Result.MinBuffer then
 		Result.MaxBuffer = Result.MinBuffer
 	end
-	Result.WorkerCount = math.floor(Result.WorkerCount)
 	Result.FarStride = math.floor(Result.FarStride)
 	Result.SnapshotCapacity = math.floor(Result.SnapshotCapacity)
 	Result.HistoryCapacity = math.max(8, math.ceil(Result.HistorySeconds / Result.TickRate))

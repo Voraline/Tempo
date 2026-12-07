@@ -4,9 +4,9 @@ Entity replication for Roblox built around Parallel Luau. Server entities and pl
 
 ## How it works
 
-**Server.** Entities are sharded across `WorkerCount` Actors by id. Each worker, in parallel, reads its parts, detects change against two reference states (near and far), filters per player by distance, encodes each changed entity once, and assembles per-player packets by memory copy. Only the final `FireClient` calls run serially, in one batch per worker per tick.
+**Server.** Entities are handled by a single Actor worker. The worker, in parallel with the main thread, reads its parts, detects change against two reference states (near and far), filters per player by distance, encodes each changed entity once, and assembles per-player packets by memory copy. Only the final `FireClient` calls run serially, in one batch per tick.
 
-**Client.** Each worker receives its own shard's `UnreliableRemoteEvent` directly with `ConnectParallel`, so decoding never touches the main thread. Every frame the workers interpolate in parallel and apply the results in one serial section with `BulkMoveTo`. Idle entities cost nothing: only entities with unsettled snapshots are stepped, and a frame with no movement never synchronizes.
+**Client.** The client worker receives the `UnreliableRemoteEvent` directly with `ConnectParallel`, so decoding never touches the main thread. Every frame the worker interpolates in parallel and apply the results in one serial section with `BulkMoveTo`. Idle entities cost nothing: only entities with unsettled snapshots are stepped, and a frame with no movement never synchronizes.
 
 **Player characters.** Each client reports its own root part at `TickRate`. The server validates the report against the part's real position and velocity, then relays it to nearby players. If reports stop, the server falls back to sampling the part itself.
 
@@ -64,7 +64,7 @@ Send `RenderTime` to the server with a hit request and pass it to `GetCFrameAt` 
 
 ### Config
 
-Pass overrides to `Tempo.Start`: `WorkerCount`, `TickRate`, `NearDistance`, `FarDistance`, `LeaveMargin`, `FarStride`, `PositionEpsilon`, `RotationEpsilon`, `MinBuffer`, `MaxBuffer`, `SnapshotCapacity`, `HistorySeconds`, `ReportTolerance`, `ReportSpeedFactor`, `ReportTimeout`, `ClockInterval`, `TrackCharacters`, `Broadcast`, `WorldOriginX`, `WorldOriginY`, `WorldOriginZ`, `WorldRadius`. The client takes `WorkerCount` and `TickRate` from the server.
+Pass overrides to `Tempo.Start`: `TickRate`, `NearDistance`, `FarDistance`, `LeaveMargin`, `FarStride`, `PositionEpsilon`, `RotationEpsilon`, `MinBuffer`, `MaxBuffer`, `SnapshotCapacity`, `HistorySeconds`, `ReportTolerance`, `ReportSpeedFactor`, `ReportTimeout`, `ClockInterval`, `TrackCharacters`, `Broadcast`, `WorldOriginX`, `WorldOriginY`, `WorldOriginZ`, `WorldRadius`. The client takes `TickRate` from the server.
 
 Characters are registered automatically unless `TrackCharacters = false`.
 

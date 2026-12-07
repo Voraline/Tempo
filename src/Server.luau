@@ -100,7 +100,7 @@ function HandleClass.Destroy(Self: Types.Handle)
 	Handles[Self.Id] = nil
 	ByInstance[Self.Instance] = nil
 	Histories[Self.Id] = nil
-	Workers:Send(Self.Shard, Topics.Remove, Self.Id)
+	Workers:Send(1, Topics.Remove, Self.Id)
 	if Self.Connection then
 		Self.Connection:Disconnect()
 		Self.Connection = nil
@@ -125,7 +125,7 @@ function HandleClass.SetOwner(Self: Types.Handle, Owner: Player?)
 	Self.Owner = Owner
 	local UserId = if Owner then Owner.UserId else 0
 	Self.Instance:SetAttribute(Attributes.Owner, UserId)
-	Workers:Send(Self.Shard, Topics.Owner, Self.Id, UserId)
+	Workers:Send(1, Topics.Owner, Self.Id, UserId)
 end
 
 function HandleClass.Teleport(Self: Types.Handle, Target: CFrame)
@@ -133,18 +133,18 @@ function HandleClass.Teleport(Self: Types.Handle, Target: CFrame)
 		return
 	end
 	Self.Instance.CFrame = Target
-	Workers:Send(Self.Shard, Topics.Teleport, Self.Id)
+	Workers:Send(1, Topics.Teleport, Self.Id)
 end
 
 function HandleClass.Pause(Self: Types.Handle)
 	if not Self.Destroyed then
-		Workers:Send(Self.Shard, Topics.Pause, Self.Id, true)
+		Workers:Send(1, Topics.Pause, Self.Id, true)
 	end
 end
 
 function HandleClass.Resume(Self: Types.Handle)
 	if not Self.Destroyed then
-		Workers:Send(Self.Shard, Topics.Pause, Self.Id, false)
+		Workers:Send(1, Topics.Pause, Self.Id, false)
 	end
 end
 
@@ -234,7 +234,6 @@ function Server.Register(Target: Instance, Options: Types.Options?): Types.Handl
 	local Part = ResolvePart(Target)
 	assert(not ByInstance[Part], "Tempo: instance is already registered")
 	local Id = AllocateId()
-	local Shard = Id % Settings.WorkerCount + 1
 	local Owner = if Options then Options.Owner else nil
 	local Full = if Options and Options.Full then true else false
 	local Locked = if Options and Options.Lock then true else false
@@ -244,7 +243,6 @@ function Server.Register(Target: Instance, Options: Types.Options?): Types.Handl
 	local History = CreateHistory()
 	local Handle = setmetatable({
 		Id = Id,
-		Shard = Shard,
 		Instance = Part,
 		Owner = Owner,
 		Full = Full,
@@ -263,7 +261,7 @@ function Server.Register(Target: Instance, Options: Types.Options?): Types.Handl
 	Part:SetAttribute(Attributes.Full, Full)
 	Part:SetAttribute(Attributes.Direct, Direct)
 	Part:SetAttribute(Attributes.Locked, Locked)
-	Workers:Send(Shard, Topics.Add, Id, Part, Full, OwnerId, History, Paused)
+	Workers:Send(1, Topics.Add, Id, Part, Full, OwnerId, History, Paused)
 	CollectionService:AddTag(Part, Protocol.Tag)
 	Handle.Connection = Part.Destroying:Once(function()
 		Handle.Connection = nil
@@ -340,20 +338,17 @@ end
 local function CreateRemotes(): Folder
 	local Folder = Instance.new("Folder")
 	Folder.Name = Protocol.RemotesName
-	Folder:SetAttribute("Shards", Settings.WorkerCount)
 	Folder:SetAttribute("TickRate", Settings.TickRate)
 	Folder:SetAttribute("WorldOriginX", Settings.WorldOriginX)
 	Folder:SetAttribute("WorldOriginY", Settings.WorldOriginY)
 	Folder:SetAttribute("WorldOriginZ", Settings.WorldOriginZ)
 	Folder:SetAttribute("WorldRadius", Settings.WorldRadius)
-	for Shard = 1, Settings.WorkerCount do
-		local State = Instance.new("UnreliableRemoteEvent")
-		State.Name = `State{Shard}`
-		State.Parent = Folder
-		local Report = Instance.new("UnreliableRemoteEvent")
-		Report.Name = `Report{Shard}`
-		Report.Parent = Folder
-	end
+	local State = Instance.new("UnreliableRemoteEvent")
+	State.Name = "State"
+	State.Parent = Folder
+	local Report = Instance.new("UnreliableRemoteEvent")
+	Report.Name = "Report"
+	Report.Parent = Folder
 	local Resync = Instance.new("RemoteEvent")
 	Resync.Name = "Resync"
 	Resync.Parent = Folder
@@ -368,17 +363,15 @@ function Server.Start(Overrides: { [string]: any }?)
 	Clock.Init()
 	Remotes = CreateRemotes()
 	local Template = Root.Workers.ServerWorker :: Actor
-	Workers = Pool.new(Template, Settings.WorkerCount)
-	for Shard = 1, Settings.WorkerCount do
-		Workers:Send(
-			Shard,
-			Topics.Init,
-			Settings,
-			Remotes:FindFirstChild(`State{Shard}`),
-			Remotes:FindFirstChild(`Report{Shard}`),
-			Clock.Offset
-		)
-	end
+	Workers = Pool.new(Template, 1)
+	Workers:Send(
+		1,
+		Topics.Init,
+		Settings,
+		Remotes:FindFirstChild("State"),
+		Remotes:FindFirstChild("Report"),
+		Clock.Offset
+	)
 
 	local Resync = Remotes:FindFirstChild("Resync") :: RemoteEvent
 	Resync.OnServerEvent:Connect(function(Player: Player, Ids: any)
@@ -399,7 +392,7 @@ function Server.Start(Overrides: { [string]: any }?)
 			if type(Id) == "number" then
 				local Handle = Handles[Id]
 				if Handle then
-					Workers:Send(Handle.Shard, Topics.Resync, Player.UserId, Id)
+					Workers:Send(1, Topics.Resync, Player.UserId, Id)
 				end
 			end
 		end

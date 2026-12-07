@@ -26,10 +26,6 @@ local ResyncScheduled = false
 local ResyncRemote: RemoteEvent
 local LocalPlayer = Players.LocalPlayer
 
-local function ShardOf(Id: number): number
-	return Id % Settings.WorkerCount + 1
-end
-
 local function FlushResync()
 	ResyncScheduled = false
 	if #ResyncQueue == 0 then
@@ -55,7 +51,7 @@ local function Send(Part: BasePart, Id: number)
 	local Owned = OwnerId == LocalPlayer.UserId
 	local Full = Part:GetAttribute(Attributes.Full) == true
 	local Direct = Part:GetAttribute(Attributes.Direct) == true
-	Workers:Send(ShardOf(Id), Topics.Bind, Id, Part, Owned, Full, Direct)
+	Workers:Send(1, Topics.Bind, Id, Part, Owned, Full, Direct)
 	return Owned
 end
 
@@ -103,7 +99,7 @@ local function Unbind(Part: BasePart)
 		Connection:Disconnect()
 		Connections[Part] = nil
 	end
-	Workers:Send(ShardOf(Id), Topics.Unbind, Id)
+	Workers:Send(1, Topics.Unbind, Id)
 end
 
 function Client.GetRenderTime(Target: Types.Target): number?
@@ -130,7 +126,6 @@ function Client.Start(Overrides: { [string]: any }?)
 	Started = true
 	local Remotes = Root:WaitForChild(Protocol.RemotesName) :: Folder
 	Settings = Config.Merge(Overrides)
-	Settings.WorkerCount = Remotes:GetAttribute("Shards") :: number
 	Settings.TickRate = Remotes:GetAttribute("TickRate") :: number
 	Settings.WorldOriginX = Remotes:GetAttribute("WorldOriginX") :: number
 	Settings.WorldOriginY = Remotes:GetAttribute("WorldOriginY") :: number
@@ -139,18 +134,16 @@ function Client.Start(Overrides: { [string]: any }?)
 	ResyncRemote = Remotes:WaitForChild("Resync") :: RemoteEvent
 	Clock.Init()
 	Delays = SharedTable.new()
-	Workers = Pool.new(Root.Workers.ClientWorker :: Actor, Settings.WorkerCount)
-	for Shard = 1, Settings.WorkerCount do
-		Workers:Send(
-			Shard,
-			Topics.Init,
-			Settings,
-			Remotes:WaitForChild(`State{Shard}`),
-			Remotes:WaitForChild(`Report{Shard}`),
-			Delays,
-			Clock.Offset
-		)
-	end
+	Workers = Pool.new(Root.Workers.ClientWorker :: Actor, 1)
+	Workers:Send(
+		1,
+		Topics.Init,
+		Settings,
+		Remotes:WaitForChild("State"),
+		Remotes:WaitForChild("Report"),
+		Delays,
+		Clock.Offset
+	)
 
 	CollectionService:GetInstanceAddedSignal(Protocol.Tag):Connect(function(Instance)
 		if Instance:IsA("BasePart") then

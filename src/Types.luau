@@ -1,6 +1,5 @@
 --!native
 export type Config = {
-	WorkerCount: number,
 	TickRate: number,
 	NearDistance: number,
 	FarDistance: number,
@@ -35,7 +34,6 @@ export type Options = {
 
 export type Handle = {
 	Id: number,
-	Shard: number,
 	Instance: BasePart,
 	Owner: Player?,
 	Full: boolean,
