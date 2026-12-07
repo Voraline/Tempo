@@ -21,6 +21,7 @@ type Entity = {
 	Full: boolean,
 	Owner: number,
 	Paused: boolean,
+	Locked: boolean,
 	Current: CFrame,
 	NearRef: CFrame,
 	FarRef: CFrame,
@@ -65,6 +66,8 @@ local Offset = 0
 
 local Entities: { [number]: Entity } = {}
 local Order: { Entity } = {}
+local ApplyList: { Entity } = {}
+local ApplyCount = 0
 local Viewers: { [number]: Viewer } = {}
 local ViewerList: { Viewer } = {}
 
@@ -142,7 +145,7 @@ local function RemoveEntity(Id: number)
 	end
 end
 
-local function AddEntity(Id: number, Part: BasePart, Full: boolean, Owner: number, History: any, Paused: boolean)
+local function AddEntity(Id: number, Part: BasePart, Full: boolean, Owner: number, History: any, Paused: boolean, Locked: boolean)
 	if Entities[Id] then
 		RemoveEntity(Id)
 	end
@@ -155,6 +158,7 @@ local function AddEntity(Id: number, Part: BasePart, Full: boolean, Owner: numbe
 		Full = Full,
 		Owner = Owner,
 		Paused = Paused,
+		Locked = Locked,
 		Current = Current,
 		NearRef = Current,
 		FarRef = Current,
@@ -196,6 +200,10 @@ local function Sample(Entity: Entity, Time: number, Clock: number, FarTick: bool
 			Latest = Entity.PendingCFrame
 			Stamp = Entity.PendingTime
 			Entity.Pending = false
+			if Entity.Locked then
+				ApplyCount += 1
+				ApplyList[ApplyCount] = Entity
+			end
 		elseif Clock - Entity.LastReport > Settings.ReportTimeout and Entity.Part.Parent then
 			Latest = Entity.Part.CFrame
 		end
@@ -340,6 +348,7 @@ local function Tick()
 	TickIndex += 1
 	SlotCursor = 0
 	OutboxCount = 0
+	ApplyCount = 0
 	local FarTick = TickIndex % Settings.FarStride == 0
 	local Count = #Order
 	for Index = 1, Count do
@@ -420,8 +429,15 @@ local function Tick()
 			Entity.TeleportFar = false
 		end
 	end
-	if OutboxCount > 0 then
+	if OutboxCount > 0 or ApplyCount > 0 then
 		task.synchronize()
+		for Index = 1, ApplyCount do
+			local Entity = ApplyList[Index]
+			local Part = Entity.Part
+			if Part.Parent and Entities[Entity.Id] == Entity then
+				Part.CFrame = Entity.PendingCFrame
+			end
+		end
 		for Index = 1, OutboxCount do
 			local Item = Outbox[Index]
 			local Target = Item.Player

@@ -261,7 +261,7 @@ function Server.Register(Target: Instance, Options: Types.Options?): Types.Handl
 	Part:SetAttribute(Attributes.Full, Full)
 	Part:SetAttribute(Attributes.Direct, Direct)
 	Part:SetAttribute(Attributes.Locked, Locked)
-	Workers:Send(1, Topics.Add, Id, Part, Full, OwnerId, History, Paused)
+	Workers:Send(1, Topics.Add, Id, Part, Full, OwnerId, History, Paused, Locked)
 	CollectionService:AddTag(Part, Protocol.Tag)
 	Handle.Connection = Part.Destroying:Once(function()
 		Handle.Connection = nil
@@ -321,7 +321,7 @@ local function TrackCharacter(Player: Player)
 		if ByInstance[Primary] then
 			return
 		end
-		Current = Server.Register(Primary, { Owner = Player, Direct = true })
+		Current = Server.Register(Primary, { Owner = Player, Direct = true, Lock = true })
 	end
 	Player.CharacterAdded:Connect(OnCharacter)
 	Player.CharacterRemoving:Connect(Clear)
