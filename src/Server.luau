@@ -21,7 +21,6 @@ local Settings: Types.Config
 local Workers: Pool.Pool
 local Remotes: Folder
 local Started = false
-local Ready = false
 local Handles: { [number]: Types.Handle } = {}
 local ByInstance: { [BasePart]: Types.Handle } = {}
 local Histories: { [number]: any } = {}
@@ -232,9 +231,6 @@ end
 
 function Server.Register(Target: Instance, Options: Types.Options?): Types.Handle
 	assert(Started, "Tempo.Start must be called before Register")
-	while not Ready do
-		task.wait()
-	end
 	local Part = ResolvePart(Target)
 	assert(not ByInstance[Part], "Tempo: instance is already registered")
 	local Id = AllocateId()
@@ -265,7 +261,7 @@ function Server.Register(Target: Instance, Options: Types.Options?): Types.Handl
 	Part:SetAttribute(Attributes.Full, Full)
 	Part:SetAttribute(Attributes.Direct, Direct)
 	Part:SetAttribute(Attributes.Locked, Locked)
-	Workers:Send(1, Topics.Add, Id, Part, Full, OwnerId, History, Paused, Locked)
+	Workers:Send(1, Topics.Add, Id, Part, Full, OwnerId, History, Paused)
 	CollectionService:AddTag(Part, Protocol.Tag)
 	Handle.Connection = Part.Destroying:Once(function()
 		Handle.Connection = nil
@@ -325,7 +321,7 @@ local function TrackCharacter(Player: Player)
 		if ByInstance[Primary] then
 			return
 		end
-		Current = Server.Register(Primary, { Owner = Player, Direct = true, Lock = true })
+		Current = Server.Register(Primary, { Owner = Player, Direct = true })
 	end
 	Player.CharacterAdded:Connect(OnCharacter)
 	Player.CharacterRemoving:Connect(Clear)
@@ -376,7 +372,6 @@ function Server.Start(Overrides: { [string]: any }?)
 		Remotes:FindFirstChild("Report"),
 		Clock.Offset
 	)
-	Ready = true
 
 	local Resync = Remotes:FindFirstChild("Resync") :: RemoteEvent
 	Resync.OnServerEvent:Connect(function(Player: Player, Ids: any)
